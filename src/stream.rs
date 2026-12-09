@@ -19,7 +19,7 @@ use crate::{
     translate::{
         allowed_upstream_tool_names, completed_tool_arguments, custom_tool_input,
         response_function_name_for_responses, uses_plaintext_collaboration_args,
-        validate_tool_call_entries, CustomToolMap, NamespaceToolMap,
+        validate_client_tool_calls, CustomToolMap, NamespaceToolMap,
     },
     types::{ChatMessage, ChatRequest, ChatStreamChunk, ChatUsage},
     upstream_request::UpstreamRequestConfig,
@@ -209,6 +209,33 @@ pub fn translate_stream(
                         stream_failure = Some(("upstream_stream_error", message));
                         break 'events;
                     }
+                    // Some providers repeat choice 0 with an empty delta in the
+                    // usage trailer. Check raw fields so unknown payload cannot
+                    // disappear through serde before this decision.
+                    let empty_terminal_trailer = terminal_choice_seen
+                        && value.get("usage").is_some_and(Value::is_object)
+                        && value.get("choices").and_then(Value::as_array).is_some_and(|choices| {
+                            choices.len() == 1
+                                && choices[0].get("index").and_then(Value::as_u64) == Some(0)
+                                && choices[0].get("finish_reason").is_none_or(|reason| {
+                                    reason.is_null() || reason.as_str() == finish_reason.as_deref()
+                                })
+                                && choices[0].get("delta").and_then(Value::as_object).is_some_and(|delta| {
+                                    delta.iter().all(|(key, v)| (key == "role" && v.as_str() == Some("assistant"))
+                                        || v.is_null()
+                                        || v.as_str() == Some("")
+                                        || v.as_array().is_some_and(Vec::is_empty))
+                                })
+                        });
+                    if terminal_choice_seen && value.get("choices").and_then(Value::as_array).is_some_and(|v| !v.is_empty()) {
+                        let delta_keys: Vec<_> = value["choices"][0]["delta"].as_object()
+                            .map(|delta| delta.keys().cloned().collect()).unwrap_or_default();
+                        debug!(accepted_empty_usage_trailer = empty_terminal_trailer, ?delta_keys,
+                            content_bytes = value["choices"][0]["delta"]["content"].as_str().map(str::len),
+                            role = value["choices"][0]["delta"]["role"].as_str(),
+                            usage_present = value.get("usage").is_some_and(|v| v.is_object()),
+                            "post-finish choice shape (content omitted)");
+                    }
                     match serde_json::from_value::<ChatStreamChunk>(value) {
                         Err(e) => {
                             let message = e.to_string();
@@ -220,6 +247,10 @@ pub fn translate_stream(
                             let ChatStreamChunk { choices, usage } = chunk;
                             if usage.is_some() {
                                 stream_usage = usage;
+                            }
+                            if empty_terminal_trailer {
+                                debug!("accepted empty choice usage trailer after finish_reason");
+                                continue 'events;
                             }
                             if !choices.is_empty()
                                 && (terminal_choice_seen
@@ -489,7 +520,7 @@ pub fn translate_stream(
             }
         }
 
-        if let Err(message) = validate_tool_call_entries(
+        if let Err(message) = validate_client_tool_calls(
             tool_calls.values().map(|call| (call.id.as_str(), call.name.as_str())),
             &allowed_tool_names,
         ) {
@@ -677,7 +708,7 @@ pub fn translate_stream(
             let assistant_msg = ChatMessage {
                 role: "assistant".into(),
                 content: if accumulated_text.is_empty() { None } else { Some(serde_json::Value::String(accumulated_text.clone())) },
-                reasoning_content: if accumulated_reasoning.is_empty() { None } else { Some(accumulated_reasoning.clone()) },
+                reasoning_content: Some(accumulated_reasoning.clone()),
                 tool_calls: assistant_tool_calls,
                 tool_call_id: None,
                 name: None,
@@ -685,8 +716,9 @@ pub fn translate_stream(
 
             // Index reasoning by turn fingerprint so it can be recovered when
             // Codex replays the full conversation in input[] without previous_response_id.
-            if !accumulated_reasoning.is_empty() {
-                sessions.store_turn_reasoning(&request_messages, &assistant_msg, accumulated_reasoning.clone());
+            sessions.store_turn_reasoning(&request_messages, &assistant_msg, accumulated_reasoning.clone());
+            if message_output_index.is_some() {
+                sessions.store_reasoning(format!("item:{msg_item_id}"), accumulated_reasoning.clone());
             }
 
             // Save the full request conversation (including current input items)

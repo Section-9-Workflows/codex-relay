@@ -142,6 +142,27 @@ impl SessionStore {
         };
         state.load_disk_index();
         state.enforce_limits();
+        // Repair older indexes from the ORIGINAL final provider reply only.
+        // Earlier messages were translated input and may themselves have lost
+        // reasoning; treating those as authoritative would erase real state.
+        for id in state.session_order.clone() {
+            let messages = state.load_session_messages(&id);
+            if let Some((assistant, prior)) = messages.split_last() {
+                if assistant.role != "assistant" {
+                    continue;
+                }
+                let reasoning = assistant.reasoning_content.clone().unwrap_or_default();
+                if !assistant.text_content().is_empty() {
+                    state.insert_turn_reasoning(Self::turn_key(prior, assistant), reasoning.clone());
+                }
+                for call in assistant.tool_calls.iter().flatten() {
+                    if let Some(id) = call.get("id").and_then(|v| v.as_str()).filter(|id| !id.is_empty()) {
+                        state.insert_reasoning(id.to_string(), reasoning.clone());
+                    }
+                }
+            }
+        }
+        state.enforce_limits();
 
         Self {
             state: Arc::new(Mutex::new(state)),
@@ -151,11 +172,9 @@ impl SessionStore {
     /// Store reasoning_content keyed by the tool call_id so it can be
     /// injected back when the same call_id appears in a subsequent request.
     pub fn store_reasoning(&self, call_id: String, reasoning: String) {
-        if !reasoning.is_empty() {
-            let mut state = self.state.lock().expect("session store mutex poisoned");
-            state.insert_reasoning(call_id, reasoning);
-            state.enforce_limits();
-        }
+        let mut state = self.state.lock().expect("session store mutex poisoned");
+        state.insert_reasoning(call_id, reasoning);
+        state.enforce_limits();
     }
 
     /// Look up stored reasoning_content for a call_id.
@@ -177,28 +196,26 @@ impl SessionStore {
         assistant: &ChatMessage,
         reasoning: String,
     ) {
-        if !reasoning.is_empty() {
-            let mut state = self.state.lock().expect("session store mutex poisoned");
+        let mut state = self.state.lock().expect("session store mutex poisoned");
 
-            // Store under a replay-visible turn key so identical assistant
-            // text in different conversations cannot overwrite reasoning.
-            let content = assistant.text_content();
-            if !content.is_empty() {
-                let key = Self::turn_key(prior, assistant);
-                state.insert_turn_reasoning(key, reasoning.clone());
-            }
-            // Also store under each tool call_id (existing mechanism).
-            if let Some(tcs) = &assistant.tool_calls {
-                for tc in tcs {
-                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                        if !id.is_empty() {
-                            state.insert_reasoning(id.to_string(), reasoning.clone());
-                        }
+        // Store under a replay-visible turn key so identical assistant
+        // text in different conversations cannot overwrite reasoning.
+        let content = assistant.text_content();
+        if !content.is_empty() {
+            let key = Self::turn_key(prior, assistant);
+            state.insert_turn_reasoning(key, reasoning.clone());
+        }
+        // Also store under each tool call_id (existing mechanism).
+        if let Some(tcs) = &assistant.tool_calls {
+            for tc in tcs {
+                if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                    if !id.is_empty() {
+                        state.insert_reasoning(id.to_string(), reasoning.clone());
                     }
                 }
             }
-            state.enforce_limits();
         }
+        state.enforce_limits();
     }
 
     /// Look up reasoning_content for an assistant turn by its text content.

@@ -56,6 +56,19 @@ pub fn to_chat_request(
         complete_message_tool_arguments(message);
     }
 
+    // Restore only values recorded from actual provider replies. A cache miss
+    // stays None: never substitute empty text for reasoning that was lost.
+    for i in 0..messages.len() {
+        let (prior, remaining) = messages.split_at_mut(i);
+        let message = &mut remaining[0];
+        if message.role == "assistant" && message.reasoning_content.is_none() {
+            message.reasoning_content = message.tool_calls.iter().flatten()
+                .filter_map(|call| call.get("id").and_then(Value::as_str))
+                .find_map(|id| sessions.get_reasoning(id))
+                .or_else(|| sessions.get_turn_reasoning(prior, message));
+        }
+    }
+
     // History can contain poison blank messages from an earlier turn. Remove
     // them before deciding whether an existing system prompt suppresses the
     // current request's instructions. Keep the newest one as a fallback in
@@ -219,6 +232,23 @@ pub fn to_chat_request(
                         "function_call_output" | "custom_tool_call_output" => {
                             let call_id =
                                 item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+                            // Codex publishes the active goal as context, without a tool call.
+                            if call_id.is_empty()
+                                && item.get("namespace").and_then(Value::as_str) == Some("agent")
+                                && item.get("name").and_then(Value::as_str) == Some("goal_objective")
+                            {
+                                messages.push(ChatMessage {
+                                    role: "user".into(),
+                                    content: Some(json!(format!("Active goal:\n{}",
+                                        item.get("output").and_then(Value::as_str).unwrap_or("")))),
+                                    reasoning_content: None,
+                                    tool_calls: None,
+                                    tool_call_id: None,
+                                    name: None,
+                                });
+                                i += 1;
+                                continue;
+                            }
                             // Skip function_call_output items if a tool response
                             // for this call_id already exists in history or input.
                             if !seen_tool_responses.insert(call_id.to_string()) {
@@ -252,8 +282,9 @@ pub fn to_chat_request(
                             // from the turn-level index (needed for thinking models like
                             // DeepSeek that require reasoning_content to be passed back).
                             if msg.role == "assistant" {
-                                msg.reasoning_content =
-                                    sessions.get_turn_reasoning(&messages, &msg);
+                                msg.reasoning_content = item.get("id").and_then(Value::as_str)
+                                    .and_then(|id| sessions.get_reasoning(&format!("item:{id}")))
+                                    .or_else(|| sessions.get_turn_reasoning(&messages, &msg));
                             }
                             // System/developer messages from input items must go to the
                             // front of the array. Codex sometimes interleaves them between
@@ -468,6 +499,7 @@ pub(crate) fn validate_tool_call_entries<'a>(
     allowed_names: &HashSet<String>,
 ) -> Result<(), &'static str> {
     let mut call_ids = HashSet::new();
+    let mut undeclared = false;
     for (call_id, name) in entries {
         if call_id.is_empty() {
             return Err("upstream returned an empty tool call ID");
@@ -475,11 +507,32 @@ pub(crate) fn validate_tool_call_entries<'a>(
         if !call_ids.insert(call_id) {
             return Err("upstream returned duplicate tool call IDs");
         }
-        if name.is_empty() || !allowed_names.contains(name) {
-            return Err("upstream returned an undeclared tool call");
-        }
+        undeclared |= name.is_empty() || !allowed_names.contains(name);
+    }
+    if undeclared {
+        return Err("upstream returned an undeclared tool call");
     }
     Ok(())
+}
+
+/// Preserve native tool-error continuation: the client owns dispatch and authorization.
+pub(crate) fn validate_client_tool_calls<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    allowed_names: &HashSet<String>,
+) -> Result<(), &'static str> {
+    let entries: Vec<_> = entries.into_iter().collect();
+    match validate_tool_call_entries(entries.iter().copied(), allowed_names) {
+        Err("upstream returned an undeclared tool call") if entries.iter().all(|(_, name)| !name.is_empty()) => {
+            for (_, name) in entries.iter().filter(|(_, name)| !allowed_names.contains(*name)) {
+                // Never log arguments, reasoning, or arbitrary provider text.
+                if name.len() <= 128 && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
+                    tracing::warn!(tool = name, "forwarding unadvertised tool call for native client validation");
+                }
+            }
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// Chat Completions providers may omit the arguments delta for a function
@@ -780,10 +833,12 @@ pub fn from_chat_response_with_tool_maps(
         }));
     }
 
+    choice.message.reasoning_content.get_or_insert_with(String::new);
     let text = choice.message.text_content().to_string();
     if !text.is_empty() || choice.message.tool_calls.is_none() {
         output.push(json!({
             "type": "message",
+            "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
             "role": "assistant",
             "content": [{
                 "type": "output_text",

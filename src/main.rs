@@ -233,7 +233,11 @@ async fn main() -> Result<()> {
     // The relay binds 127.0.0.1 by default; --bind can expose it more widely,
     // so be mindful of DoS when binding to a non-loopback address.
     let app = Router::new()
-        .route("/v1/responses", post(handle_responses))
+        // Codex treats 426 during its WebSocket handshake as an explicit signal
+        // to use Responses HTTP immediately, instead of retrying a 405.
+        .route("/v1/responses", post(handle_responses).get(|| async {
+            (StatusCode::UPGRADE_REQUIRED, "Use Responses HTTP POST; WebSockets are not supported")
+        }))
         .route("/v1/models", get(handle_models))
         .fallback(handle_fallback)
         .layer(DefaultBodyLimit::disable())
@@ -1241,7 +1245,7 @@ async fn handle_blocking(
                                 .unwrap_or("");
                             (call_id, name)
                         });
-                    if let Err(message) = translate::validate_tool_call_entries(
+                    if let Err(message) = translate::validate_client_tool_calls(
                         tool_call_entries,
                         &allowed_tool_names,
                     ) {
@@ -1253,8 +1257,14 @@ async fn handle_blocking(
                         if let Some(reasoning) = assistant
                             .reasoning_content
                             .as_ref()
-                            .filter(|reasoning| !reasoning.is_empty())
                         {
+                            for item in &resp.output {
+                                if item.get("type").and_then(serde_json::Value::as_str) == Some("message") {
+                                    if let Some(id) = item.get("id").and_then(serde_json::Value::as_str) {
+                                        state.sessions.store_reasoning(format!("item:{id}"), reasoning.clone());
+                                    }
+                                }
+                            }
                             state.sessions.store_turn_reasoning(
                                 &chat_req.messages,
                                 assistant,
